@@ -1,6 +1,26 @@
 const fs = require('fs');
 const { execSync } = require('child_process');
 const readline = require('readline');
+const OpenAI = require('openai');
+
+// Initialize OpenAI client
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY || 'your-api-key-here'  // Set via environment variable
+});
+
+// Check if API key is set
+function checkApiKey() {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey || apiKey === 'your-api-key-here') {
+    console.error('\n⚠️  OpenAI API key not found!');
+    console.error('Please set your API key:');
+    console.error('1. Get your API key from: https://platform.openai.com/api-keys');
+    console.error('2. Set it as environment variable: export OPENAI_API_KEY=your-key-here');
+    console.error('3. Or create a .env file with: OPENAI_API_KEY=your-key-here\n');
+    return false;
+  }
+  return true;
+}
 
 // System goals baked into the first message
 const SYSTEM = `You are a coding agent.
@@ -23,7 +43,7 @@ function applyUnifiedDiff(path, diff) {
 
 function describe(goal, filePath) {
   const fileContent = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : 'File not found';
-  return `Goal: ${goal}\n\nFile to analyze/fix: ${filePath}\n\nFile content:\n${fileContent}`;
+  return `Goal: ${goal}\n\nFile to analyze/fix: ${filePath}\n\nFile content:\n${truncate(fileContent, 500)}`;
 }
 
 function looksDone(content) {
@@ -60,81 +80,122 @@ const tools = {
   searchCode: ({ query, dir = "." }) => ripgrep(query, dir),
 };
 
-// Mock LLM for demo purposes (replace with real LLM integration)
-const mockLLM = {
-  async chat({ messages }) {
-    const lastMessage = messages[messages.length - 1];
-    
-    // Simple pattern matching to demonstrate agent behavior
-    if (lastMessage.content.includes('Goal:')) {
-      // Extract the original file path from the goal message
-      const originalPath = getOriginalFilePath(lastMessage.content);
-      return {
-        content: 'I need to analyze the file first.',
-        tool_call: { name: 'readFile', args: { path: originalPath } }
-      };
-    }
-    
-    if (lastMessage.role === 'tool' && lastMessage.name === 'readFile') {
-      // After reading file, decide what to do
-      const fileContent = lastMessage.content;
-      if (fileContent.includes('function') || fileContent.includes('def')) {
-        const originalPath = getOriginalFilePath(messages[1].content);
-        const outputPath = extractFilePath(messages[1].content);
+// Real LLM integration using OpenAI
+const realLLM = {
+  async chat({ model, messages, tools, tool_choice }) {
+    try {
+      // Convert our tool format to OpenAI's function calling format
+      const functions = tools.map(tool => ({
+        type: "function",
+        function: {
+          name: tool.name,
+          description: getToolDescription(tool.name),
+          parameters: getToolParameters(tool.name)
+        }
+      }));
+
+      const completion = await openai.chat.completions.create({
+        model: model || "gpt-4o-mini",
+        messages: messages,
+        tools: functions,
+        tool_choice: tool_choice === "auto" ? "auto" : undefined,
+      });
+
+      const response = completion.choices[0].message;
+      
+      // Check if the model wants to use a tool
+      if (response.tool_calls && response.tool_calls.length > 0) {
+        const toolCall = response.tool_calls[0];
         return {
-          content: 'I found code that needs improvement. Let me create a fixed version.',
-          tool_call: { 
-            name: 'editFile', 
-            args: { 
-              path: outputPath, 
-              content: improveCode(fileContent) 
-            } 
+          content: response.content || '',
+          tool_call: {
+            id: toolCall.id,
+            name: toolCall.function.name,
+            args: JSON.parse(toolCall.function.arguments)
           }
         };
       }
+
+      // No tool call, just return the content
+      return {
+        content: response.content
+      };
+    } catch (error) {
+      console.error('OpenAI API Error:', error.message);
+      // Fallback to a simple response
+      return {
+        content: '<DONE>\n<SUMMARY>Error occurred during processing. Please check your API key and try again.</SUMMARY>'
+      };
     }
-    
-    return {
-      content: '<DONE>\n<SUMMARY>Analysis complete. I have read the file and created an improved version.</SUMMARY>'
-    };
   }
 };
 
-function getOriginalFilePath(content) {
-  const match = content.match(/File to analyze\/fix: (.+)/);
-  return match ? match[1] : 'input.txt';
+// Tool descriptions for OpenAI function calling
+function getToolDescription(toolName) {
+  const descriptions = {
+    readFile: "Read the contents of a file",
+    editFile: "Create or edit a file with new content",
+    runTests: "Run tests to verify code functionality",
+    searchCode: "Search for code patterns in the codebase"
+  };
+  return descriptions[toolName] || "Unknown tool";
 }
 
-function extractFilePath(content) {
-  const match = content.match(/File to analyze\/fix: (.+)/);
-  const originalPath = match ? match[1] : 'input.txt';
-  // Clean up the path and create a proper output filename
-  const cleanPath = originalPath.replace(/^\.\//, '');
-  const baseName = cleanPath.replace(/\.[^/.]+$/, '');
-  const extension = cleanPath.match(/\.[^/.]+$/)?.[0] || '';
-  return `${baseName}_fixed${extension}`;
-}
-
-function improveCode(code) {
-  // Simple code improvements for demo
-  let improved = code;
-  
-  // Add comments to functions
-  improved = improved.replace(/function (\w+)/g, '// Improved function\nfunction $1');
-  improved = improved.replace(/def (\w+)/g, '# Improved function\ndef $1');
-  
-  // Add error handling
-  if (improved.includes('fs.readFileSync') && !improved.includes('try')) {
-    improved = `try {\n${improved}\n} catch (error) {\n  console.error('Error:', error.message);\n}`;
-  }
-  
-  return improved;
+// Tool parameters for OpenAI function calling
+function getToolParameters(toolName) {
+  const parameters = {
+    readFile: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "The file path to read"
+        }
+      },
+      required: ["path"]
+    },
+    editFile: {
+      type: "object", 
+      properties: {
+        path: {
+          type: "string",
+          description: "The file path to create or edit"
+        },
+        content: {
+          type: "string",
+          description: "The new content for the file"
+        }
+      },
+      required: ["path", "content"]
+    },
+    runTests: {
+      type: "object",
+      properties: {},
+      required: []
+    },
+    searchCode: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "The search query pattern"
+        },
+        dir: {
+          type: "string", 
+          description: "Directory to search in",
+          default: "."
+        }
+      },
+      required: ["query"]
+    }
+  };
+  return parameters[toolName] || { type: "object", properties: {}, required: [] };
 }
 
 // Single LLM call helper that supports tool use
 async function think(messages) {
-  return mockLLM.chat({
-    model: "gpt-4.1-mini", // any coding-capable model
+  return realLLM.chat({
+    model: "gpt-4o-mini", // OpenAI model
     messages,
     tools: [
       // tool *specs* only
@@ -164,24 +225,53 @@ async function solve(goal, filePath) {
     console.log(`Agent response: ${res.content}`);
 
     if (res.tool_call) {
+      // First add the assistant's message with tool_calls to the conversation
+      messages.push({
+        role: "assistant",
+        content: res.content || null,
+        tool_calls: [{
+          id: res.tool_call.id,
+          type: "function",
+          function: {
+            name: res.tool_call.name,
+            arguments: JSON.stringify(res.tool_call.args)
+          }
+        }]
+      });
+
       // LLM chose a tool
-      const { name, args } = res.tool_call;
+      const { id, name, args } = res.tool_call;
       console.log(`Using tool: ${name} with args:`, args);
       
       try {
         const output = await tools[name](args);
         console.log(`Tool output: ${truncate(output, 200)}`);
-        messages.push({ role: "tool", name, content: truncate(output) });
+        messages.push({ 
+          role: "tool", 
+          tool_call_id: id,
+          content: truncate(output) 
+        });
         continue; // loop: LLM will see tool output next
       } catch (error) {
         const errorMsg = `Tool error: ${error.message}`;
         console.log(errorMsg);
-        messages.push({ role: "tool", name, content: errorMsg });
+        messages.push({ 
+          role: "tool", 
+          tool_call_id: id,
+          content: errorMsg 
+        });
         continue;
       }
     }
 
-    // No tool? Treat as reasoning/output. Check if done.
+    // No tool? Add assistant's message and check if done
+    if (res.content) {
+      messages.push({
+        role: "assistant", 
+        content: res.content
+      });
+    }
+
     if (looksDone(res.content)) {
       return finalize(res.content); // e.g., show summary + final diffs
     }
@@ -243,15 +333,28 @@ async function main() {
   try {
     console.log('=== Simple Agentic Coding Assistant ===\n');
     
+    // Check API key before proceeding
+    if (!checkApiKey()) {
+      rl.close();
+      return;
+    }
+    
     // Get user prompt
     const prompt = await askQuestion('Enter your coding task or issue: ');
     
     // Get file path
     const filePath = await askQuestion('Enter the path to the file to analyze: ');
     
-    // Check if file exists
+    // Check if file exists and is a file (not a directory)
     if (!fs.existsSync(filePath)) {
       console.log(`Error: File '${filePath}' not found.`);
+      rl.close();
+      return;
+    }
+    
+    const stats = fs.statSync(filePath);
+    if (stats.isDirectory()) {
+      console.log(`Error: '${filePath}' is a directory. Please provide a specific file path.`);
       rl.close();
       return;
     }
