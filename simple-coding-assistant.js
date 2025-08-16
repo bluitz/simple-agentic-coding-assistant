@@ -27,7 +27,11 @@ const SYSTEM = `You are a coding agent.
 - Plan steps before acting
 - Use tools to read/edit files and run tests
 - Stop when tests pass and diff is minimal
-- If something fails, self-review and try again`;
+- If something fails, self-review and try again
+- When given a task, extract any mentioned file paths from the user's request
+- If a file path doesn't exist, use listFiles to find similar files and suggest the best match
+- If no exact file is specified, analyze the task to determine which files to work with
+- Always confirm the file you're working with before proceeding`;
 
 // Helper functions
 function applyUnifiedDiff(path, diff) {
@@ -41,9 +45,16 @@ function applyUnifiedDiff(path, diff) {
   }
 }
 
-function describe(goal, filePath) {
-  const fileContent = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : 'File not found';
-  return `Goal: ${goal}\n\nFile to analyze/fix: ${filePath}\n\nFile content:\n${truncate(fileContent, 500)}`;
+function describe(goal) {
+  // Extract potential file paths from the goal using simple regex
+  const filePathMatches = goal.match(/[\w\-\.\/]+\.(js|ts|py|md|json|txt|jsx|tsx|css|html)/g) || [];
+  
+  if (filePathMatches.length > 0) {
+    const suggestedFile = filePathMatches[0];
+    return `Goal: ${goal}\n\nSuggested file from task: ${suggestedFile}\nNote: Use tools to verify file exists and find alternatives if needed.`;
+  }
+  
+  return `Goal: ${goal}\n\nNote: No specific file mentioned. Use listFiles or searchCode to identify relevant files for this task.`;
 }
 
 function looksDone(content) {
@@ -65,10 +76,31 @@ function ripgrep(query, dir) {
 
 // Tool surface (tiny interface)
 const tools = {
-  readFile: ({ path }) => fs.readFileSync(path, "utf8"),
+  readFile: ({ path }) => {
+    try {
+      return fs.readFileSync(path, "utf8");
+    } catch (error) {
+      return `Error reading file: ${error.message}`;
+    }
+  },
   editFile: ({ path, content }) => {
-    fs.writeFileSync(path, content);
-    return `File ${path} updated successfully`;
+    try {
+      fs.writeFileSync(path, content);
+      return `File ${path} updated successfully`;
+    } catch (error) {
+      return `Error writing file: ${error.message}`;
+    }
+  },
+  listFiles: ({ dir = ".", pattern = "" }) => {
+    try {
+      const files = fs.readdirSync(dir, { withFileTypes: true })
+        .filter(dirent => dirent.isFile())
+        .map(dirent => dirent.name)
+        .filter(name => pattern ? name.includes(pattern) : true);
+      return `Files in ${dir}:\n${files.join('\n')}`;
+    } catch (error) {
+      return `Error listing files: ${error.message}`;
+    }
   },
   runTests: () => {
     try {
@@ -135,6 +167,7 @@ function getToolDescription(toolName) {
   const descriptions = {
     readFile: "Read the contents of a file",
     editFile: "Create or edit a file with new content",
+    listFiles: "List files in a directory, optionally filtered by pattern",
     runTests: "Run tests to verify code functionality",
     searchCode: "Search for code patterns in the codebase"
   };
@@ -167,6 +200,21 @@ function getToolParameters(toolName) {
         }
       },
       required: ["path", "content"]
+    },
+    listFiles: {
+      type: "object",
+      properties: {
+        dir: {
+          type: "string",
+          description: "Directory to list files from",
+          default: "."
+        },
+        pattern: {
+          type: "string",
+          description: "Optional pattern to filter files by name"
+        }
+      },
+      required: []
     },
     runTests: {
       type: "object",
@@ -201,6 +249,7 @@ async function think(messages) {
       // tool *specs* only
       { name: "readFile" },
       { name: "editFile" },
+      { name: "listFiles" },
       { name: "runTests" },
       { name: "searchCode" },
     ],
@@ -208,10 +257,10 @@ async function think(messages) {
   });
 }
 
-async function solve(goal, filePath) {
+async function solve(goal) {
   let messages = [
     { role: "system", content: SYSTEM },
-    { role: "user", content: describe(goal, filePath) },
+    { role: "user", content: describe(goal) },
   ];
 
   let iterations = 0;
@@ -339,30 +388,13 @@ async function main() {
       return;
     }
     
-    // Get user prompt
-    const prompt = await askQuestion('Enter your coding task or issue: ');
-    
-    // Get file path
-    const filePath = await askQuestion('Enter the path to the file to analyze: ');
-    
-    // Check if file exists and is a file (not a directory)
-    if (!fs.existsSync(filePath)) {
-      console.log(`Error: File '${filePath}' not found.`);
-      rl.close();
-      return;
-    }
-    
-    const stats = fs.statSync(filePath);
-    if (stats.isDirectory()) {
-      console.log(`Error: '${filePath}' is a directory. Please provide a specific file path.`);
-      rl.close();
-      return;
-    }
+    // Get user prompt (including file path if specified)
+    const prompt = await askQuestion('Enter your coding task (include file path if specific file needed): ');
     
     console.log('\n=== Processing ===\n');
     
-    // Run the solver
-    const result = await solve(prompt, filePath);
+    // Run the solver - LLM will handle file path resolution
+    const result = await solve(prompt);
     
     console.log('\n=== Task Complete ===');
     
